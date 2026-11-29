@@ -265,6 +265,12 @@ public class SettingsApp {
     }
 
     void keyboardPage() {
+        LinearLayout sysCard = card();
+        row(sysCard, "System keyboard", "Use this keyboard in every app on the device", button("Enable\u2026", () -> a.startExternal(new Intent(Settings.ACTION_INPUT_METHOD_SETTINGS))));
+        row(sysCard, "Switch keyboard", "Choose macOS Keyboard in the list", button("Switch\u2026", () -> {
+            try { ((android.view.inputmethod.InputMethodManager) a.getSystemService(android.content.Context.INPUT_METHOD_SERVICE)).showInputMethodPicker(); } catch (Exception e) { }
+        }));
+        row(sysCard, "Keyboard setup", "Status and a place to try it", button("Open", () -> a.startExternal(new Intent(a, KeyboardSetupActivity.class))));
         LinearLayout c = card();
         String det = MacKeyboard.isTabletDevice(a) ? "Tablet" : "Phone";
         row(c, "Detected device", "The keyboard design follows your device", Ui.tv(a, det, 12.5f, Theme.sub(), true));

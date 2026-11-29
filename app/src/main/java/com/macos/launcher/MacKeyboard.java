@@ -4,8 +4,15 @@ import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
-import android.graphics.Color;
+import android.content.SharedPreferences;
 import android.graphics.Paint;
+import android.graphics.PorterDuff;
+import android.graphics.RectF;
+import android.graphics.drawable.Drawable;
+import android.net.Uri;
+import android.widget.ImageView;
+import android.widget.ScrollView;
+import android.graphics.Color;
 import android.graphics.Rect;
 import android.graphics.drawable.GradientDrawable;
 import android.speech.RecognizerIntent;
@@ -35,6 +42,8 @@ import java.util.Locale;
  * and comes in two designs: iPad (full, with number row) and iPhone (compact, glass keys). Phone/tablet is detected
  * automatically and can be switched in System Settings. Includes QuickType suggestions, emoji (with search),
  * personal stickers, memoji-style faces, dictation, language switching and a floating mode.
+ * The same view code also runs as the real Android system keyboard (see MacIme): in that case {@code act} is null,
+ * {@code ime} is true and all text goes through an InputConnection instead of an EditText.
  */
 public class MacKeyboard {
     // ---------------------------------------------------------------- languages
@@ -74,10 +83,16 @@ public class MacKeyboard {
     }
 
     // ---------------------------------------------------------------- state
-    final MainActivity a;
+    final MainActivity act;          // null when this keyboard runs as the system keyboard
+    final Context a;
+    final SharedPreferences prefs;
+    final boolean ime;
+    MacIme svc;
     final FrameLayout host;
     final LinearLayout panel;
     EditText target;
+    Io io;
+    int sw, sh;
     boolean showing, floating, tablet;
     int shift, page, lang;          // page: 0 letters, 1 numbers, 2 symbols, 3 emoji
     long lastShift, lastSpace;
@@ -87,22 +102,15 @@ public class MacKeyboard {
     final android.os.Handler h = new android.os.Handler();
     TextView bubble;
     FrameLayout altPop;
-    static final String[] CAT_ICON = {"\uD83D\uDD58", "\uD83D\uDE00", "\uD83D\uDC3B", "\uD83C\uDF54", "\u26BD", "\uD83D\uDE97", "\uD83D\uDCA1", "\uD83D\uDD23", "\uD83C\uDFF3", "\uD83C\uDFAD", "\uD83D\uDDBC"};
-    static String[] emojiCache;
+    /** Free space above the keys (system keyboard only) where key bubbles and popups are drawn. */
+    static final int STRIP_DP = 64;
+    /** Category tab icons (supplied icon set) for emCat 0..10; 9 = memoji (SF symbol), 10 = stickers. */
+    static final String[] CAT_ICON = {"kb_cat_1", "kb_cat_2", "kb_cat_3", "kb_cat_4", "kb_cat_5", "kb_cat_6", "kb_cat_7", "kb_cat_8", "kb_cat_9", "", "kb_cat_0"};
 
+    /** Launcher keyboard: follows the focused EditText inside the launcher. */
     public MacKeyboard(final MainActivity act) {
-        a = act;
-        tablet = detectTablet();
-        lang = a.prefs.getInt("kb_lang", 0);
-        host = new FrameLayout(a);
-        host.setClipChildren(false);
-        host.setVisibility(View.GONE);
-        panel = new LinearLayout(a);
-        panel.setOrientation(LinearLayout.VERTICAL);
-        panel.setClickable(true);
-        host.addView(panel, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
-        a.screen.addView(host, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
-        a.getWindow().getDecorView().getViewTreeObserver().addOnGlobalFocusChangeListener((o, n) -> {
+        this(act, act, false);
+        act.getWindow().getDecorView().getViewTreeObserver().addOnGlobalFocusChangeListener((o, n) -> {
             if (n instanceof EditText) {
                 EditText e = (EditText) n;
                 e.setShowSoftInputOnFocus(false);
@@ -110,13 +118,46 @@ public class MacKeyboard {
                 setTarget(e);
                 show();
             } else if (o instanceof EditText && showing) {
-                h.postDelayed(() -> { View f = a.getCurrentFocus(); if (!(f instanceof EditText)) hide(); }, 120);
+                h.postDelayed(() -> { View f = act.getCurrentFocus(); if (!(f instanceof EditText)) hide(); }, 120);
             }
         });
     }
 
+    MacKeyboard(Context ctx, MainActivity act, boolean ime) {
+        this.a = ctx;
+        this.act = act;
+        this.ime = ime;
+        prefs = ctx.getSharedPreferences("mac", 0);
+        Emoji.init(ctx);
+        refreshMetrics();
+        tablet = detectTablet();
+        lang = prefs.getInt("kb_lang", 0);
+        host = new FrameLayout(a);
+        host.setClipChildren(false);
+        panel = new LinearLayout(a);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setClickable(true);
+        if (ime) {
+            host.setClipToPadding(false);
+            host.setPadding(0, dp(STRIP_DP), 0, 0);
+            host.addView(panel, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
+            showing = true;
+        } else {
+            host.setVisibility(View.GONE);
+            host.addView(panel, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
+            act.screen.addView(host, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
+        }
+    }
+
+    void refreshMetrics() {
+        if (act != null) { sw = act.sw; sh = act.sh; }
+        else { android.util.DisplayMetrics dm = a.getResources().getDisplayMetrics(); sw = dm.widthPixels; sh = dm.heightPixels; }
+    }
+
+    int dp(float v) { return act != null ? act.dp(v) : Math.round(v * a.getResources().getDisplayMetrics().density); }
+
     boolean detectTablet() {
-        String t = a.prefs.getString("kb_type", "Auto");
+        String t = prefs.getString("kb_type", "Auto");
         if (t.equals("iPad")) return true;
         if (t.equals("iPhone")) return false;
         return isTabletDevice(a);
@@ -131,13 +172,13 @@ public class MacKeyboard {
     }
 
     void setTarget(EditText e) {
-        if (target != e) { target = e; shift = 0; page = 0; emSearch = false; searchBuf.setLength(0); autoCap(); }
+        if (target != e) { target = e; io = new EtIo(e); shift = 0; page = 0; emSearch = false; searchBuf.setLength(0); autoCap(); }
     }
 
     /** Called from MainActivity for taps on an already focused field so it can reopen after being hidden. */
     public void onTouch(MotionEvent e) {
         if (e.getActionMasked() != MotionEvent.ACTION_UP) return;
-        View f = a.getCurrentFocus();
+        View f = act.getCurrentFocus();
         if (!(f instanceof EditText) || showing) return;
         Rect r = new Rect();
         f.getGlobalVisibleRect(r);
@@ -147,7 +188,7 @@ public class MacKeyboard {
     public void show() {
         if (target == null) return;
         tablet = detectTablet();
-        floating = a.prefs.getBoolean("kb_float", false);
+        floating = prefs.getBoolean("kb_float", false);
         showing = true;
         host.setVisibility(View.VISIBLE);
         host.bringToFront();
@@ -156,6 +197,7 @@ public class MacKeyboard {
     }
 
     public void hide() {
+        if (ime) { dismissAlt(); if (svc != null) svc.requestHideSelf(0); return; }
         showing = false;
         host.setVisibility(View.GONE);
         unpan();
@@ -164,23 +206,25 @@ public class MacKeyboard {
 
     // ---------------------------------------------------------------- panning of the screen content
     void pan() {
+        if (ime) return;
         if (!showing || target == null || floating) { unpan(); return; }
         int[] loc = new int[2];
         target.getLocationOnScreen(loc);
-        float cur = a.screen.getChildAt(0).getTranslationY();
+        float cur = act.screen.getChildAt(0).getTranslationY();
         float baseBottom = loc[1] + target.getHeight() - cur;
-        float limit = a.sh - panel.getHeight() - a.dp(10);
+        float limit = sh - panel.getHeight() - dp(10);
         float ty = baseBottom > limit ? limit - baseBottom : 0;
-        ty = Math.max(-a.sh * .6f, ty);
-        for (int i = 0; i < a.screen.getChildCount(); i++) {
-            View c = a.screen.getChildAt(i);
+        ty = Math.max(-sh * .6f, ty);
+        for (int i = 0; i < act.screen.getChildCount(); i++) {
+            View c = act.screen.getChildAt(i);
             if (c != host) c.animate().translationY(ty).setDuration(160).start();
         }
     }
 
     void unpan() {
-        for (int i = 0; i < a.screen.getChildCount(); i++) {
-            View c = a.screen.getChildAt(i);
+        if (ime) return;
+        for (int i = 0; i < act.screen.getChildCount(); i++) {
+            View c = act.screen.getChildAt(i);
             if (c != host && c.getTranslationY() != 0) c.animate().translationY(0).setDuration(160).start();
         }
     }
@@ -196,44 +240,47 @@ public class MacKeyboard {
     GradientDrawable keyBg(int color) {
         GradientDrawable g = new GradientDrawable();
         g.setColor(color);
-        g.setCornerRadius(a.dp(tablet ? 7 : 8.5f));
+        g.setCornerRadius(dp(tablet ? 7 : 8.5f));
         return g;
     }
 
     // ---------------------------------------------------------------- build
     int rowHeight(int rows) {
-        float avail = Math.min(a.sh * (floating ? .45f : .56f), a.dp(floating ? 230 : 330));
-        int rh = (int) ((avail - a.dp(40)) / rows);
-        return Math.max(a.dp(30), Math.min(a.dp(floating ? 34 : 50), rh));
+        float avail = Math.min(sh * (floating ? .45f : .56f), dp(floating ? 230 : 330));
+        int rh = (int) ((avail - dp(40)) / rows);
+        int max = floating ? 34 : 50;
+        if (ime) max = sh > sw ? 46 : 42;
+        return Math.max(dp(30), Math.min(dp(max), rh));
     }
 
     void build() {
         panel.removeAllViews();
         dismissAlt();
+        if (ime) { floating = false; refreshMetrics(); tablet = detectTablet(); }
         boolean ph = !tablet || floating;
-        int pad = a.dp(floating ? 6 : (ph ? 4 : 6));
-        panel.setPadding(pad, a.dp(4), pad, a.dp(floating ? 4 : 6));
+        int pad = dp(floating ? 6 : (ph ? 4 : 6));
+        panel.setPadding(pad, dp(4), pad, dp(floating ? 4 : 6));
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(cBg());
-        float r = a.dp(floating ? 18 : (tablet ? 0 : 14));
+        float r = dp(floating ? 18 : (tablet || ime ? 0 : 14));
         bg.setCornerRadii(new float[]{r, r, r, r, floating ? r : 0, floating ? r : 0, floating ? r : 0, floating ? r : 0});
         panel.setBackground(bg);
         FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) panel.getLayoutParams();
         if (floating) {
-            lp.width = a.dp(330);
+            lp.width = dp(330);
             lp.gravity = Gravity.BOTTOM | Gravity.LEFT;
-            if (panel.getTag() == null) { panel.setTranslationX((a.sw - a.dp(330)) / 2f); panel.setTranslationY(-a.dp(10)); panel.setTag("f"); }
+            if (panel.getTag() == null) { panel.setTranslationX((sw - dp(330)) / 2f); panel.setTranslationY(-dp(10)); panel.setTag("f"); }
         } else {
-            lp.width = (!tablet) ? Math.min(a.sw, a.dp(620)) : -1;
+            lp.width = (!tablet && !ime) ? Math.min(sw, dp(620)) : -1;
             lp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
             panel.setTranslationX(0); panel.setTranslationY(0); panel.setTag(null);
         }
         panel.setLayoutParams(lp);
-        panel.setElevation(a.dp(8));
+        panel.setElevation(dp(8));
 
         if (page == 3) { buildEmoji(); }
         else {
-            panel.addView(buildBar(), new LinearLayout.LayoutParams(-1, a.dp(emSearch ? 42 : 38)));
+            panel.addView(buildBar(), new LinearLayout.LayoutParams(-1, dp(emSearch ? 42 : 38)));
             int rows = (tablet && !floating && page == 0) ? 5 : 4;
             int rh = rowHeight(rows);
             if (page == 0) letters(rh); else symbols(rh);
@@ -242,24 +289,24 @@ public class MacKeyboard {
             View grab = new View(a);
             GradientDrawable gd = new GradientDrawable();
             gd.setColor(dark() ? 0x66FFFFFF : 0x55000000);
-            gd.setCornerRadius(a.dp(3));
+            gd.setCornerRadius(dp(3));
             grab.setBackground(gd);
             FrameLayout gw = new FrameLayout(a);
-            gw.addView(grab, new FrameLayout.LayoutParams(a.dp(70), a.dp(5), Gravity.CENTER));
+            gw.addView(grab, new FrameLayout.LayoutParams(dp(70), dp(5), Gravity.CENTER));
             gw.setOnTouchListener(new View.OnTouchListener() {
                 float dx, dy;
                 @Override public boolean onTouch(View v, MotionEvent e) {
                     switch (e.getActionMasked()) {
                         case MotionEvent.ACTION_DOWN: dx = panel.getTranslationX() - e.getRawX(); dy = panel.getTranslationY() - e.getRawY(); return true;
                         case MotionEvent.ACTION_MOVE:
-                            panel.setTranslationX(Math.max(0, Math.min(a.sw - panel.getWidth(), e.getRawX() + dx)));
-                            panel.setTranslationY(Math.min(0, Math.max(-(a.sh - panel.getHeight()), e.getRawY() + dy)));
+                            panel.setTranslationX(Math.max(0, Math.min(sw - panel.getWidth(), e.getRawX() + dx)));
+                            panel.setTranslationY(Math.min(0, Math.max(-(sh - panel.getHeight()), e.getRawY() + dy)));
                             return true;
                     }
                     return true;
                 }
             });
-            panel.addView(gw, new LinearLayout.LayoutParams(-1, a.dp(14)));
+            panel.addView(gw, new LinearLayout.LayoutParams(-1, dp(14)));
         }
     }
 
@@ -273,10 +320,10 @@ public class MacKeyboard {
             LinearLayout wrap = new LinearLayout(a);
             wrap.setGravity(Gravity.CENTER_VERTICAL);
             TextView q = Ui.tv(a, searchBuf.length() == 0 ? L.t("Search") : searchBuf.toString(), 14, searchBuf.length() == 0 ? 0xFF8E8E93 : cText(), false);
-            q.setPadding(a.dp(10), 0, a.dp(10), 0);
+            q.setPadding(dp(10), 0, dp(10), 0);
             q.setGravity(Gravity.CENTER_VERTICAL);
             q.setBackground(keyBg(cKey()));
-            wrap.addView(q, new LinearLayout.LayoutParams(a.dp(130), -1));
+            wrap.addView(q, new LinearLayout.LayoutParams(dp(130), -1));
             HorizontalScrollView hs = new HorizontalScrollView(a);
             hs.setHorizontalScrollBarEnabled(false);
             LinearLayout res = new LinearLayout(a);
@@ -284,19 +331,18 @@ public class MacKeyboard {
             if (searchBuf.length() > 0) for (final String e : searchEmoji(searchBuf.toString())) res.addView(emojiCell(e, 24, () -> { insert(e); recent(e); }));
             hs.addView(res);
             wrap.addView(hs, new LinearLayout.LayoutParams(0, -1, 1f));
-            TextView x = Ui.tv(a, "\u2715", 15, 0xFF8E8E93, true);
-            x.setGravity(Gravity.CENTER);
+            FrameLayout x = iconBox(sfImg("xmark_circle_fill", 0xFF8E8E93), 17);
             x.setOnClickListener(v -> { emSearch = false; searchBuf.setLength(0); page = 3; build(); });
-            wrap.addView(x, new LinearLayout.LayoutParams(a.dp(36), -1));
+            wrap.addView(x, new LinearLayout.LayoutParams(dp(36), -1));
             bar.addView(wrap, new LinearLayout.LayoutParams(-1, -1));
             return bar;
         }
         if (tablet && !floating) {
-            bar.addView(barBtn("\u21B6", () -> target.onTextContextMenuItem(android.R.id.undo)), new LinearLayout.LayoutParams(a.dp(40), -1));
-            bar.addView(barBtn("\u21B7", () -> target.onTextContextMenuItem(android.R.id.redo)), new LinearLayout.LayoutParams(a.dp(40), -1));
-            bar.addView(barBtn("\u2398", () -> target.onTextContextMenuItem(android.R.id.paste)), new LinearLayout.LayoutParams(a.dp(40), -1));
+            bar.addView(barIcon("arrow_uturn_backward", () -> io.menu(android.R.id.undo)), new LinearLayout.LayoutParams(dp(40), -1));
+            bar.addView(barIcon("arrow_uturn_forward", () -> io.menu(android.R.id.redo)), new LinearLayout.LayoutParams(dp(40), -1));
+            bar.addView(barIcon("doc_on_clipboard", () -> io.menu(android.R.id.paste)), new LinearLayout.LayoutParams(dp(40), -1));
         }
-        List<String> sg = a.prefs.getBoolean("kb_predict", true) && !isPasswordField() ? suggestions() : new ArrayList<String>();
+        List<String> sg = prefs.getBoolean("kb_predict", true) && !isPasswordField() ? suggestions() : new ArrayList<String>();
         for (int i = 0; i < 3; i++) {
             final String w = i < sg.size() ? sg.get(i) : "";
             TextView t = Ui.tv(a, w, 14.5f, cText(), false);
@@ -307,11 +353,11 @@ public class MacKeyboard {
             if (i < 2) {
                 View d = new View(a);
                 d.setBackgroundColor(dark() ? 0x33FFFFFF : 0x22000000);
-                LinearLayout.LayoutParams dl = new LinearLayout.LayoutParams(1, a.dp(20));
+                LinearLayout.LayoutParams dl = new LinearLayout.LayoutParams(1, dp(20));
                 bar.addView(d, dl);
             }
         }
-        if (tablet && !floating) bar.addView(barBtn("Aa", null), new LinearLayout.LayoutParams(a.dp(52), -1));
+        if (tablet && !floating) bar.addView(barBtn("Aa", null), new LinearLayout.LayoutParams(dp(52), -1));
         return bar;
     }
 
@@ -322,11 +368,45 @@ public class MacKeyboard {
         return t;
     }
 
-    boolean isPasswordField() {
-        if (target == null) return false;
-        int it = target.getInputType() & android.text.InputType.TYPE_MASK_VARIATION;
-        return it == android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD || it == android.text.InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
-                || it == android.text.InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD;
+    boolean isPasswordField() { return io != null && io.password(); }
+
+    // ---------------------------------------------------------------- icons (supplied icon set + SF symbols, never emoji)
+    int resId(String n) { return a.getResources().getIdentifier(n, "drawable", a.getPackageName()); }
+
+    /** Image from the supplied keyboard icon set; tint 0 keeps the original colours. */
+    ImageView res(String name, int tint) {
+        ImageView iv = new ImageView(a);
+        iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        iv.setImageResource(resId(name));
+        if (tint != 0) iv.setColorFilter(tint, PorterDuff.Mode.SRC_IN);
+        return iv;
+    }
+
+    ImageView sfImg(String name, int tint) {
+        ImageView iv = new ImageView(a);
+        iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        Drawable d = Sf.get(a, name, tint);
+        if (d != null) iv.setImageDrawable(d);
+        return iv;
+    }
+
+    FrameLayout iconBox(View ic, float sizeDp) {
+        FrameLayout f = new FrameLayout(a);
+        f.addView(ic, new FrameLayout.LayoutParams(dp(sizeDp), dp(sizeDp), Gravity.CENTER));
+        return f;
+    }
+
+    FrameLayout iconKey(View ic, int bgc, float wDp, float hDp) {
+        FrameLayout f = new FrameLayout(a);
+        f.setBackground(keyBg(bgc));
+        f.addView(ic, new FrameLayout.LayoutParams(dp(wDp), dp(hDp), Gravity.CENTER));
+        return f;
+    }
+
+    FrameLayout barIcon(String sf, final Runnable r) {
+        FrameLayout f = iconBox(sfImg(sf, cText()), 20);
+        f.setOnClickListener(v -> { r.run(); tick(v); });
+        return f;
     }
 
     // ---------------------------------------------------------------- key rows
@@ -334,14 +414,14 @@ public class MacKeyboard {
         LinearLayout r = new LinearLayout(a);
         r.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, rh);
-        lp.topMargin = a.dp(tablet && !floating ? 5 : 6);
+        lp.topMargin = dp(tablet && !floating ? 5 : 6);
         panel.addView(r, lp);
         return r;
     }
 
     void add(LinearLayout r, View v, float w) {
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -1, w);
-        int m = a.dp(tablet && !floating ? 3 : 2.5f);
+        int m = dp(tablet && !floating ? 3 : 2.5f);
         lp.setMargins(m, 0, m, 0);
         r.addView(v, lp);
     }
@@ -367,7 +447,7 @@ public class MacKeyboard {
         LinearLayout r2 = row(rh);
         if (big) add(r2, capsKey(), 1.7f); else spacer(r2, .5f);
         for (int i = 0; i < lay[1].length(); i++) add(r2, charKey(cased(String.valueOf(lay[1].charAt(i))), true), 1f);
-        if (big) add(r2, special("return", this::enter), 1.7f); else spacer(r2, .5f);
+        if (big) add(r2, special(enterLabel(), this::enter), 1.7f); else spacer(r2, .5f);
         LinearLayout r3 = row(rh);
         add(r3, shiftKey(), big ? 2.1f : 1.4f);
         for (int i = 0; i < lay[2].length(); i++) add(r3, charKey(cased(String.valueOf(lay[2].charAt(i))), true), 1f);
@@ -397,9 +477,9 @@ public class MacKeyboard {
         LinearLayout r = row(rh);
         boolean big = tablet && !floating;
         if (big && !sym) {
-            add(r, special("\uD83D\uDE00", () -> { page = 3; build(); }), 1.3f);
+            add(r, emojiKey(), 1.3f);
             add(r, special(".?123", () -> { page = 1; build(); }), 1.3f);
-            add(r, special("\uD83C\uDFA4", this::dictate), 1.3f);
+            add(r, micKey(), 1.3f);
             add(r, spaceKey(), 6f);
             add(r, special(".?123", () -> { page = 1; build(); }), 1.3f);
             add(r, globeKey(), 1.3f);
@@ -408,15 +488,30 @@ public class MacKeyboard {
             add(r, special(sym ? "ABC" : "123", () -> { page = sym ? 0 : 1; build(); }), 1.4f);
             add(r, globeKey(), 1.1f);
             add(r, spaceKey(), 4.6f);
-            add(r, special("\uD83C\uDFA4", this::dictate), 1.1f);
-            add(r, special("return", this::enter), 1.7f);
+            add(r, micKey(), 1.1f);
+            add(r, special(enterLabel(), this::enter), 1.7f);
+        }
+    }
+
+    /** Label of the return key; the system keyboard follows the app's IME action (Go, Search, Send ...). */
+    String enterLabel() {
+        if (!ime || svc == null || svc.info == null) return "return";
+        int o = svc.info.imeOptions;
+        if ((o & EditorInfo.IME_FLAG_NO_ENTER_ACTION) != 0) return "return";
+        switch (o & EditorInfo.IME_MASK_ACTION) {
+            case EditorInfo.IME_ACTION_GO: return "Go";
+            case EditorInfo.IME_ACTION_SEARCH: return "Search";
+            case EditorInfo.IME_ACTION_SEND: return "Send";
+            case EditorInfo.IME_ACTION_NEXT: return "Next";
+            case EditorInfo.IME_ACTION_DONE: return "Done";
+            default: return "return";
         }
     }
 
     // ---------------------------------------------------------------- key factories
     void tick(View v) {
-        if (a.prefs.getBoolean("kb_haptic", true)) v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
-        if (a.prefs.getBoolean("kb_sound", true)) v.playSoundEffect(SoundEffectConstants.CLICK);
+        if (prefs.getBoolean("kb_haptic", true)) v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+        if (prefs.getBoolean("kb_sound", true)) v.playSoundEffect(SoundEffectConstants.CLICK);
     }
 
     TextView base(String label, int bgc, float size) {
@@ -431,20 +526,36 @@ public class MacKeyboard {
         return t;
     }
 
-    TextView special(final String label, final Runnable r) {
-        final TextView t = base(label, cSpecial(), label.length() > 3 && !label.startsWith("\uD83D") ? 12.5f : 15f);
-        if (label.equals("\uD83D\uDE00") || label.equals("\uD83C\uDFA4")) t.setTextSize(17);
+    /** Press feedback + action for a special (grey) key. */
+    void wire(final View t, final int bgc, final Runnable r) {
         t.setOnTouchListener((v, e) -> {
             if (e.getActionMasked() == MotionEvent.ACTION_DOWN) { t.setBackground(keyBg(cPress())); tick(v); }
-            else if (e.getActionMasked() == MotionEvent.ACTION_UP) { t.setBackground(keyBg(cSpecial())); r.run(); }
-            else if (e.getActionMasked() == MotionEvent.ACTION_CANCEL) t.setBackground(keyBg(cSpecial()));
+            else if (e.getActionMasked() == MotionEvent.ACTION_UP) { t.setBackground(keyBg(bgc)); r.run(); }
+            else if (e.getActionMasked() == MotionEvent.ACTION_CANCEL) t.setBackground(keyBg(bgc));
             return true;
         });
+    }
+
+    TextView special(final String label, final Runnable r) {
+        final TextView t = base(label, cSpecial(), label.length() > 3 ? 12.5f : 15f);
+        wire(t, cSpecial(), r);
         return t;
     }
 
+    View emojiKey() {
+        FrameLayout f = iconKey(res(dark() ? "kb_emoji_w" : "kb_emoji_b", 0), cSpecial(), 22, 22);
+        wire(f, cSpecial(), () -> { page = 3; build(); });
+        return f;
+    }
+
+    View micKey() {
+        FrameLayout f = iconKey(res("kb_mic", cText()), cSpecial(), 14, 22);
+        wire(f, cSpecial(), this::dictate);
+        return f;
+    }
+
     View shiftKey() {
-        final TextView t = base(shift == 2 ? "\u21EA" : "\u21E7", shift > 0 ? cKey() : cSpecial(), 19);
+        final FrameLayout t = iconKey(sfImg(shift == 2 ? "capslock_fill" : shift == 1 ? "shift_fill" : "shift", cText()), shift > 0 ? cKey() : cSpecial(), 21, 21);
         t.setOnTouchListener((v, e) -> {
             if (e.getActionMasked() == MotionEvent.ACTION_DOWN) tick(v);
             if (e.getActionMasked() == MotionEvent.ACTION_UP) {
@@ -463,7 +574,7 @@ public class MacKeyboard {
     View capsKey() {
         final TextView t = base("caps lock", shift == 2 ? cKey() : cSpecial(), 12.5f);
         t.setGravity(Gravity.BOTTOM | Gravity.LEFT);
-        t.setPadding(a.dp(8), 0, 0, a.dp(6));
+        t.setPadding(dp(8), 0, 0, dp(6));
         t.setOnTouchListener((v, e) -> {
             if (e.getActionMasked() == MotionEvent.ACTION_DOWN) tick(v);
             if (e.getActionMasked() == MotionEvent.ACTION_UP) { shift = shift == 2 ? 0 : 2; build(); }
@@ -473,7 +584,7 @@ public class MacKeyboard {
     }
 
     View delKey() {
-        final TextView t = base("\u232B", cSpecial(), 19);
+        final FrameLayout t = iconKey(sfImg("delete_left", cText()), cSpecial(), 23, 23);
         final Runnable rep = new Runnable() { @Override public void run() { backspace(); tick(t); h.postDelayed(this, 55); } };
         t.setOnTouchListener((v, e) -> {
             switch (e.getActionMasked()) {
@@ -506,7 +617,7 @@ public class MacKeyboard {
     }
 
     View hideKey() {
-        final TextView t = base("\u2328\u2193", cSpecial(), 16);
+        final FrameLayout t = iconKey(sfImg("keyboard_chevron_compact_down", cText()), cSpecial(), 24, 24);
         final boolean[] lp = {false};
         t.setOnTouchListener((v, e) -> {
             if (e.getActionMasked() == MotionEvent.ACTION_DOWN) { lp[0] = false; tick(v); h.postDelayed(() -> { lp[0] = true; kbMenu(t, true); }, 420); }
@@ -518,13 +629,13 @@ public class MacKeyboard {
     }
 
     View globeKey() {
-        final TextView t = base("\uD83C\uDF10", cSpecial(), 17);
+        final FrameLayout t = iconKey(res("kb_globe", cText()), cSpecial(), 21, 21);
         final boolean[] lp = {false};
         t.setOnTouchListener((v, e) -> {
             if (e.getActionMasked() == MotionEvent.ACTION_DOWN) { lp[0] = false; tick(v); h.postDelayed(() -> { lp[0] = true; kbMenu(t, false); }, 380); }
             if (e.getActionMasked() == MotionEvent.ACTION_UP) {
                 h.removeCallbacksAndMessages(null);
-                if (!lp[0]) { lang = (lang + 1) % LANG_NAMES.length; a.prefs.edit().putInt("kb_lang", lang).apply(); build(); }
+                if (!lp[0]) { lang = (lang + 1) % LANG_NAMES.length; prefs.edit().putInt("kb_lang", lang).apply(); build(); }
             }
             if (e.getActionMasked() == MotionEvent.ACTION_CANCEL) h.removeCallbacksAndMessages(null);
             return true;
@@ -583,13 +694,13 @@ public class MacKeyboard {
         bubble = Ui.tv(a, ch, 28, cText(), false);
         bubble.setGravity(Gravity.CENTER);
         bubble.setBackground(keyBg(dark() ? 0xFF6A6A6E : 0xFFFFFFFF));
-        bubble.setElevation(a.dp(6));
+        bubble.setElevation(dp(6));
         int[] kl = new int[2], hl = new int[2];
         key.getLocationOnScreen(kl);
         host.getLocationOnScreen(hl);
-        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(key.getWidth() + a.dp(14), key.getHeight() + a.dp(18), Gravity.TOP | Gravity.LEFT);
-        lp.leftMargin = kl[0] - hl[0] - a.dp(7);
-        lp.topMargin = kl[1] - hl[1] - key.getHeight() - a.dp(14);
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(key.getWidth() + dp(14), key.getHeight() + dp(18), Gravity.TOP | Gravity.LEFT);
+        lp.leftMargin = kl[0] - hl[0] - dp(7);
+        lp.topMargin = kl[1] - hl[1] - key.getHeight() - dp(14);
         host.addView(bubble, lp);
     }
 
@@ -598,25 +709,25 @@ public class MacKeyboard {
     LinearLayout showAlts(View key, String ch, String alts) {
         dismissAlt();
         final LinearLayout box = new LinearLayout(a);
-        box.setPadding(a.dp(4), a.dp(4), a.dp(4), a.dp(4));
+        box.setPadding(dp(4), dp(4), dp(4), dp(4));
         box.setBackground(keyBg(dark() ? 0xFF4A4A4E : 0xFFFFFFFF));
-        box.setElevation(a.dp(8));
+        box.setElevation(dp(8));
         List<String> all = new ArrayList<>();
         all.add(ch);
         for (int i = 0; i < alts.length(); i++) all.add(String.valueOf(alts.charAt(i)));
         for (String s : all) {
             TextView t = Ui.tv(a, s, 22, cText(), false);
             t.setGravity(Gravity.CENTER);
-            box.addView(t, new LinearLayout.LayoutParams(a.dp(34), a.dp(44)));
+            box.addView(t, new LinearLayout.LayoutParams(dp(34), dp(44)));
         }
         int[] kl = new int[2], hl = new int[2];
         key.getLocationOnScreen(kl);
         host.getLocationOnScreen(hl);
-        int bw = a.dp(34) * all.size() + a.dp(8);
+        int bw = dp(34) * all.size() + dp(8);
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.LEFT);
         int left = kl[0] - hl[0] + key.getWidth() / 2 - bw / 2;
-        lp.leftMargin = Math.max(a.dp(4), Math.min(a.sw - bw - a.dp(4), left));
-        lp.topMargin = kl[1] - hl[1] - a.dp(52);
+        lp.leftMargin = Math.max(dp(4), Math.min(sw - bw - dp(4), left));
+        lp.topMargin = kl[1] - hl[1] - dp(52);
         host.addView(box, lp);
         altPop = new FrameLayout(a);       // marker so dismissAlt knows what to remove
         altBox = box;
@@ -646,6 +757,7 @@ public class MacKeyboard {
     }
 
     void dismissAlt() {
+        if (skinBox != null) { host.removeView(skinBox); skinBox = null; }
         if (altBox != null) { host.removeView(altBox); altBox = null; }
         altPop = null;
     }
@@ -656,46 +768,68 @@ public class MacKeyboard {
         m.setOrientation(LinearLayout.VERTICAL);
         GradientDrawable g = new GradientDrawable();
         g.setColor(dark() ? 0xF23A3A3C : 0xF5F6F6F8);
-        g.setCornerRadius(a.dp(14));
+        g.setCornerRadius(dp(14));
         g.setStroke(1, dark() ? 0x33FFFFFF : 0x22000000);
         m.setBackground(g);
-        m.setElevation(a.dp(10));
-        m.setPadding(a.dp(4), a.dp(4), a.dp(4), a.dp(4));
+        m.setElevation(dp(10));
+        m.setPadding(dp(4), dp(4), dp(4), dp(4));
         final Runnable[] close = new Runnable[1];
         List<String> labels = new ArrayList<>();
         List<Runnable> acts = new ArrayList<>();
+        final java.util.Set<Integer> checked = new java.util.HashSet<>();
         if (hideKeyMenu) {
             labels.add(floating ? "Dock" : "Floating");
-            acts.add(() -> { a.prefs.edit().putBoolean("kb_float", !floating).apply(); floating = !floating; panel.setTag(null); build(); host.post(this::pan); });
+            acts.add(() -> { prefs.edit().putBoolean("kb_float", !floating).apply(); floating = !floating; panel.setTag(null); build(); host.post(this::pan); });
             labels.add("Hide Keyboard");
             acts.add(this::hide);
         } else {
             labels.add("Keyboard Settings\u2026");
-            acts.add(() -> { hide(); a.openBuiltin("System Settings"); });
+            acts.add(() -> { if (ime) { if (svc != null) svc.openSettings(); } else { hide(); act.openBuiltin("System Settings"); } });
             labels.add("Emoji");
             acts.add(() -> { page = 3; build(); });
             for (int i = 0; i < LANG_NAMES.length; i++) {
                 final int k = i;
-                labels.add((k == lang ? "\u2713 " : "    ") + LANG_NAMES[i]);
-                acts.add(() -> { lang = k; a.prefs.edit().putInt("kb_lang", lang).apply(); page = 0; build(); });
+                labels.add(LANG_NAMES[i]); if (k == lang) checked.add(labels.size() - 1);
+                acts.add(() -> { lang = k; prefs.edit().putInt("kb_lang", lang).apply(); page = 0; build(); });
             }
         }
         for (int i = 0; i < labels.size(); i++) {
-            final Runnable act = acts.get(i);
+            final Runnable action = acts.get(i);
             TextView t = Ui.tv(a, labels.get(i), 13.5f, cText(), false);
             t.setGravity(Gravity.CENTER_VERTICAL);
-            t.setPadding(a.dp(14), 0, a.dp(14), 0);
-            t.setOnClickListener(v -> { close[0].run(); act.run(); });
-            m.addView(t, new LinearLayout.LayoutParams(a.dp(190), a.dp(34)));
+            t.setPadding(dp(14), 0, dp(14), 0);
+            if (checked.contains(i)) {
+                Drawable ck = Sf.sized(a, "checkmark", cText(), dp(12));
+                if (ck != null) { t.setCompoundDrawables(ck, null, null, null); t.setCompoundDrawablePadding(dp(6)); }
+            } else if (!hideKeyMenu && i >= 2) t.setPadding(dp(14 + 18), 0, dp(14), 0);
+            t.setOnClickListener(v -> { close[0].run(); action.run(); });
+            m.addView(t, new LinearLayout.LayoutParams(dp(190), dp(34)));
+        }
+        if (ime) {      // keyboard window has no room above the keys: show the menu as a scrollable overlay inside it
+            final ScrollView sv = new ScrollView(a);
+            sv.addView(m);
+            close[0] = () -> host.removeView(sv);
+            int mh2 = Math.min(dp(34) * labels.size() + dp(8), Math.max(dp(120), panel.getHeight() - dp(8)));
+            FrameLayout.LayoutParams lp2 = new FrameLayout.LayoutParams(dp(200), mh2, Gravity.BOTTOM | Gravity.LEFT);
+            int[] k2 = new int[2], h2 = new int[2];
+            anchor.getLocationOnScreen(k2);
+            host.getLocationOnScreen(h2);
+            lp2.leftMargin = Math.max(dp(4), Math.min(sw - dp(204), k2[0] - h2[0]));
+            lp2.bottomMargin = dp(4);
+            host.addView(sv, lp2);
+            sv.setAlpha(0f);
+            sv.animate().alpha(1f).setDuration(120).start();
+            sv.postDelayed(() -> close[0].run(), 8000);
+            return;
         }
         close[0] = () -> host.removeView(m);
         int[] kl = new int[2], hl = new int[2];
         anchor.getLocationOnScreen(kl);
         host.getLocationOnScreen(hl);
-        int mh = a.dp(34) * labels.size() + a.dp(8);
+        int mh = dp(34) * labels.size() + dp(8);
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.LEFT);
-        lp.leftMargin = Math.max(a.dp(4), Math.min(a.sw - a.dp(200), kl[0] - hl[0]));
-        lp.topMargin = Math.max(a.dp(4), kl[1] - hl[1] - mh - a.dp(6));
+        lp.leftMargin = Math.max(dp(4), Math.min(sw - dp(200), kl[0] - hl[0]));
+        lp.topMargin = Math.max(dp(4), kl[1] - hl[1] - mh - dp(6));
         host.addView(m, lp);
         m.setAlpha(0f);
         m.animate().alpha(1f).setDuration(120).start();
@@ -704,24 +838,75 @@ public class MacKeyboard {
     }
 
     // ---------------------------------------------------------------- text editing
-    CharSequence textBefore(int n) {
-        if (target == null) return "";
-        int s = Math.max(0, Math.min(target.getSelectionStart(), target.getSelectionEnd()));
-        return target.getText().subSequence(Math.max(0, s - n), s);
+    /** Where typed text goes: an EditText inside the launcher, or the InputConnection of the app using the system keyboard. */
+    interface Io {
+        CharSequence before(int n);
+        void insert(String s);
+        void replaceBefore(int n, String s);
+        void backspace();
+        void enter();
+        boolean password();
+        void menu(int id);          // android.R.id.undo / redo / paste
+        int capsMode();             // 1 = capitalise now, 0 = not, -1 = let the keyboard decide
     }
 
+    final class EtIo implements Io {
+        final EditText t;
+        EtIo(EditText t) { this.t = t; }
+        @Override public CharSequence before(int n) {
+            int s = Math.max(0, Math.min(t.getSelectionStart(), t.getSelectionEnd()));
+            return t.getText().subSequence(Math.max(0, s - n), s);
+        }
+        @Override public void insert(String s) {
+            Editable ed = t.getText();
+            int st = Math.max(0, t.getSelectionStart()), en = Math.max(0, t.getSelectionEnd());
+            ed.replace(Math.min(st, en), Math.max(st, en), s);
+        }
+        @Override public void replaceBefore(int n, String s) {
+            int st = Math.max(0, t.getSelectionStart());
+            t.getText().replace(Math.max(0, st - n), st, s);
+        }
+        @Override public void backspace() {
+            int st = t.getSelectionStart(), en = t.getSelectionEnd();
+            Editable ed = t.getText();
+            if (st != en) ed.delete(Math.min(st, en), Math.max(st, en));
+            else if (st > 0) {
+                int n = (st >= 2 && Character.isLowSurrogate(ed.charAt(st - 1)) && Character.isHighSurrogate(ed.charAt(st - 2))) ? 2 : 1;
+                ed.delete(st - n, st);
+            }
+        }
+        @Override public void enter() {
+            int ac = t.getImeOptions() & EditorInfo.IME_MASK_ACTION;
+            boolean multi = (t.getInputType() & android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE) != 0 || t.getMaxLines() > 1 && !t.isSingleLine();
+            if (ac != EditorInfo.IME_ACTION_NONE && ac != EditorInfo.IME_ACTION_UNSPECIFIED && !multi) {
+                t.onEditorAction(ac);
+            } else if (multi) { insert("\n"); autoCap(); }
+            else {
+                t.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER));
+                t.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER));
+                t.onEditorAction(EditorInfo.IME_ACTION_DONE);
+            }
+        }
+        @Override public boolean password() {
+            int it = t.getInputType() & android.text.InputType.TYPE_MASK_VARIATION;
+            return it == android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD || it == android.text.InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                    || it == android.text.InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD;
+        }
+        @Override public void menu(int id) { t.onTextContextMenuItem(id); }
+        @Override public int capsMode() { return -1; }
+    }
+
+    CharSequence textBefore(int n) { return io == null ? "" : io.before(n); }
+
     void insert(String s) {
-        if (target == null) return;
-        Editable ed = target.getText();
-        int st = Math.max(0, target.getSelectionStart()), en = Math.max(0, target.getSelectionEnd());
-        ed.replace(Math.min(st, en), Math.max(st, en), s);
+        if (io == null) return;
+        io.insert(s);
         refreshBar();
     }
 
     void replaceBefore(int n, String s) {
-        if (target == null) return;
-        int st = Math.max(0, target.getSelectionStart());
-        target.getText().replace(Math.max(0, st - n), st, s);
+        if (io == null) return;
+        io.replaceBefore(n, s);
         autoCap();
         refreshBar();
     }
@@ -742,39 +927,46 @@ public class MacKeyboard {
 
     void backspace() {
         if (emSearch) { if (searchBuf.length() > 0) searchBuf.deleteCharAt(searchBuf.length() - 1); build(); return; }
-        if (target == null) return;
-        int st = target.getSelectionStart(), en = target.getSelectionEnd();
-        Editable ed = target.getText();
-        if (st != en) ed.delete(Math.min(st, en), Math.max(st, en));
-        else if (st > 0) {
-            int n = (st >= 2 && Character.isLowSurrogate(ed.charAt(st - 1)) && Character.isHighSurrogate(ed.charAt(st - 2))) ? 2 : 1;
-            ed.delete(st - n, st);
-        }
-        if (st == 0 && en == 0) return;
+        if (io == null) return;
+        io.backspace();
         autoCap();
     }
 
     void enter() {
-        if (target == null) return;
-        int act = target.getImeOptions() & EditorInfo.IME_MASK_ACTION;
-        boolean multi = (target.getInputType() & android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE) != 0 || target.getMaxLines() > 1 && !target.isSingleLine();
-        if (act != EditorInfo.IME_ACTION_NONE && act != EditorInfo.IME_ACTION_UNSPECIFIED && !multi) {
-            target.onEditorAction(act);
-        } else if (multi) { insert("\n"); autoCap(); }
-        else {
-            target.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER));
-            target.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER));
-            target.onEditorAction(EditorInfo.IME_ACTION_DONE);
-        }
+        if (io != null) io.enter();
     }
 
     void autoCap() {
-        if (target == null || shift == 2 || isPasswordField() || LANG_TAGS[lang].startsWith("ar") || LANG_TAGS[lang].startsWith("hi") || LANG_TAGS[lang].startsWith("ko")) return;
-        CharSequence b = textBefore(3);
-        String s = b.toString();
-        boolean cap = s.isEmpty() || s.endsWith("\n") || s.matches(".*[.!?] $");
+        if (io == null || shift == 2 || isPasswordField() || LANG_TAGS[lang].startsWith("ar") || LANG_TAGS[lang].startsWith("hi") || LANG_TAGS[lang].startsWith("ko")) return;
+        int cm = io.capsMode();
+        boolean cap;
+        if (cm >= 0) cap = cm == 1;
+        else {
+            String s = textBefore(3).toString();
+            cap = s.isEmpty() || s.endsWith("\n") || s.matches(".*[.!?] $");
+        }
         int want = cap ? 1 : 0;
         if (want != shift && page == 0 && !emSearch) { shift = want; if (showing) build(); }
+    }
+
+    // ---------------------------------------------------------------- system keyboard hooks
+    /** A text field started in some app. */
+    void imeStart(int inputType) {
+        int cls = inputType & android.text.InputType.TYPE_MASK_CLASS;
+        emSearch = false;
+        searchBuf.setLength(0);
+        shift = 0;
+        page = (cls == android.text.InputType.TYPE_CLASS_NUMBER || cls == android.text.InputType.TYPE_CLASS_PHONE
+                || cls == android.text.InputType.TYPE_CLASS_DATETIME) ? 1 : 0;
+        build();
+        autoCap();
+    }
+
+    /** The cursor or text of the field changed. */
+    void imeSelection() {
+        if (emSearch || page == 3) return;
+        autoCap();
+        refreshBar();
     }
 
     // ---------------------------------------------------------------- QuickType
@@ -788,12 +980,12 @@ public class MacKeyboard {
     void learn(String w) {
         if (w.length() < 3 || isPasswordField()) return;
         String key = "kbw_" + w.toLowerCase();
-        a.prefs.edit().putInt(key, a.prefs.getInt(key, 0) + 1).apply();
-        String all = a.prefs.getString("kb_learned", "");
+        prefs.edit().putInt(key, prefs.getInt(key, 0) + 1).apply();
+        String all = prefs.getString("kb_learned", "");
         if (!(" " + all + " ").contains(" " + w.toLowerCase() + " ")) {
             all = (all + " " + w.toLowerCase()).trim();
             if (all.length() > 6000) all = all.substring(all.length() - 6000);
-            a.prefs.edit().putString("kb_learned", all).apply();
+            prefs.edit().putString("kb_learned", all).apply();
         }
     }
 
@@ -810,10 +1002,10 @@ public class MacKeyboard {
         String lw = w.toLowerCase();
         out.add("\u201C" + w + "\u201D");
         List<String> c = new ArrayList<>();
-        for (String s : a.prefs.getString("kb_learned", "").split(" "))
+        for (String s : prefs.getString("kb_learned", "").split(" "))
             if (s.startsWith(lw) && !s.equals(lw) && !c.contains(s)) c.add(s);
         // most used learned words first
-        java.util.Collections.sort(c, (x, y) -> a.prefs.getInt("kbw_" + y, 0) - a.prefs.getInt("kbw_" + x, 0));
+        java.util.Collections.sort(c, (x, y) -> prefs.getInt("kbw_" + y, 0) - prefs.getInt("kbw_" + x, 0));
         for (String s : dict) if (s.startsWith(lw) && !s.equals(lw) && !c.contains(s)) c.add(s);
         for (String s : c) {
             if (out.size() >= 3) break;
@@ -829,7 +1021,7 @@ public class MacKeyboard {
     }
 
     void pickSuggestion(String s) {
-        if (target == null) return;
+        if (io == null) return;
         String w = currentWord();
         if (s.startsWith("\u201C")) { commit(" "); return; }
         replaceBefore(w.length(), s + " ");
@@ -840,60 +1032,35 @@ public class MacKeyboard {
         if (!showing || page == 3 || emSearch || panel.getChildCount() == 0) return;
         View nb = buildBar();
         panel.removeViewAt(0);
-        panel.addView(nb, 0, new LinearLayout.LayoutParams(-1, a.dp(38)));
+        panel.addView(nb, 0, new LinearLayout.LayoutParams(-1, dp(38)));
     }
 
     // ---------------------------------------------------------------- dictation
     void dictate() {
+        if (ime) { if (svc != null) svc.startBridge("dictate"); return; }
         try {
             Intent i = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
             i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
             i.putExtra(RecognizerIntent.EXTRA_LANGUAGE, LANG_TAGS[lang]);
-            a.startActivityForResult(i, 9091);
+            act.startActivityForResult(i, 9091);
         } catch (Exception e) { Toast.makeText(a, L.t("Dictation is not available"), Toast.LENGTH_SHORT).show(); }
     }
 
     public void onDictation(int res, Intent data) {
         if (res != android.app.Activity.RESULT_OK || data == null) return;
         ArrayList<String> r = data.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS);
-        if (r == null || r.isEmpty() || target == null) return;
-        String s = r.get(0);
+        if (r == null || r.isEmpty()) return;
+        insertDictation(r.get(0));
+    }
+
+    public void insertDictation(String s) {
+        if (io == null || s == null) return;
         CharSequence b = textBefore(1);
         insert((b.length() > 0 && b.charAt(0) != ' ' ? " " : "") + s + " ");
         autoCap();
     }
 
     // ---------------------------------------------------------------- emoji panel
-    static String[] allEmoji(Paint p) {
-        if (emojiCache != null) return emojiCache;
-        String[] cats = new String[9];
-        cats[1] = range(p, 0x1F600, 0x1F64F, 0x1F910, 0x1F92F, 0x1F970, 0x1F97A, 0x1FAE0, 0x1FAE8, 0x1F972, 0x1F972) + "\uD83D\uDC4B\uD83E\uDD1A\uD83D\uDD90\u270B\uD83D\uDD96\uD83D\uDC4C\uD83E\uDD0C\uD83E\uDD0F\u270C\uD83E\uDD1E\uD83E\uDD1F\uD83E\uDD18\uD83E\uDD19\uD83D\uDC48\uD83D\uDC49\uD83D\uDC46\uD83D\uDC47\u261D\uD83D\uDC4D\uD83D\uDC4E\u270A\uD83D\uDC4A\uD83E\uDD1B\uD83E\uDD1C\uD83D\uDC4F\uD83D\uDE4C\uD83D\uDC50\uD83E\uDD32\uD83E\uDD1D\uD83D\uDE4F\uD83D\uDC40\uD83D\uDC68\uD83D\uDC69\uD83D\uDC76\uD83D\uDC7B\uD83D\uDC80\uD83D\uDC7D\uD83E\uDD16\uD83D\uDCA9";
-        cats[2] = range(p, 0x1F400, 0x1F43E, 0x1F980, 0x1F9AE, 0x1F330, 0x1F344, 0x1F337, 0x1F33C) + "\uD83D\uDC35\uD83D\uDE48\uD83D\uDE49\uD83D\uDE4A";
-        cats[3] = range(p, 0x1F345, 0x1F37F, 0x1F950, 0x1F96B, 0x1F32D, 0x1F32F);
-        cats[4] = "\u26BD\uD83C\uDFC0\uD83C\uDFC8\u26BE\uD83E\uDD4E\uD83C\uDFBE\uD83C\uDFD0\uD83C\uDFC9\uD83C\uDFB1\uD83C\uDFD3\uD83C\uDFF8\uD83E\uDD45\u26F3\uD83C\uDFF9\uD83C\uDFA3\uD83E\uDD4A\uD83E\uDD4B\u26F8\uD83C\uDFBF\uD83C\uDFC2" + range(p, 0x1F3A0, 0x1F3AF, 0x1F3C5, 0x1F3CA);
-        cats[5] = range(p, 0x1F680, 0x1F6A4, 0x1F3E0, 0x1F3F0, 0x1F30D, 0x1F30F, 0x1F5FB, 0x1F5FF, 0x1F6B2, 0x1F6B2);
-        cats[6] = "\u231A\uD83D\uDCF1\uD83D\uDCBB\u2328\uD83D\uDDA5\uD83D\uDDA8\uD83D\uDDB1" + range(p, 0x1F4A1, 0x1F4A9, 0x1F4B0, 0x1F4FF, 0x1F50B, 0x1F52E);
-        cats[7] = "\u2764\uD83E\uDDE1\uD83D\uDC9B\uD83D\uDC9A\uD83D\uDC99\uD83D\uDC9C\uD83D\uDDA4\uD83E\uDD0D\uD83E\uDD0E\uD83D\uDC94\u2763\uD83D\uDC95\uD83D\uDC9E\uD83D\uDC93\uD83D\uDC97\uD83D\uDC96\uD83D\uDC98\uD83D\uDC9D\uD83D\uDC9F\u2705\u274C\u2753\u2757\u203C\u2049\uD83D\uDCAF\uD83D\uDD25\u2728\u2B50\uD83C\uDF1F\uD83D\uDCAB" + range(p, 0x1F520, 0x1F53D);
-        StringBuilder fl = new StringBuilder();
-        for (String cc : new String[]{"ID", "US", "GB", "JP", "KR", "CN", "IN", "FR", "DE", "ES", "IT", "BR", "RU", "MY", "SG", "SA", "AE", "VN", "TH", "PH", "AU", "CA", "MX", "TR", "EG", "NL", "PT", "AR", "ZA", "NG", "PK", "BD", "CH", "SE", "NO", "PL", "UA", "KE", "NZ", "IE"}) {
-            String f = new String(Character.toChars(0x1F1E6 + cc.charAt(0) - 'A')) + new String(Character.toChars(0x1F1E6 + cc.charAt(1) - 'A'));
-            if (p.hasGlyph(f)) fl.append(f);
-        }
-        cats[8] = fl.toString();
-        emojiCache = cats;
-        return cats;
-    }
-
-    static String range(Paint p, int... r) {
-        StringBuilder sb = new StringBuilder();
-        for (int i = 0; i + 1 < r.length; i += 2)
-            for (int c = r[i]; c <= r[i + 1]; c++) {
-                String s = new String(Character.toChars(c));
-                if (p.hasGlyph(s)) sb.append(s);
-            }
-        return sb.toString();
-    }
-
     static List<String> split(String s) {
         List<String> out = new ArrayList<>();
         int i = 0;
@@ -916,14 +1083,19 @@ public class MacKeyboard {
         t.setTypeface(Emoji.font(false));
         t.setIncludeFontPadding(false);
         t.setOnClickListener(v -> { r.run(); tick(v); });
-        t.setMinWidth(a.dp(size > 24 ? 40 : 36));
+        t.setMinWidth(dp(size > 24 ? 40 : 36));
         return t;
     }
 
+    /** Recently used emoji are stored as a list separated by a tab so multi-part emoji (flags, families) stay intact. */
     List<String> recents() {
         List<String> l = new ArrayList<>();
-        String s = a.prefs.getString("kb_recent", "");
-        if (!s.isEmpty()) l.addAll(split(s));
+        String s = prefs.getString("kb_recent2", "");
+        if (!s.isEmpty()) for (String e : s.split("\t")) { if (!e.isEmpty()) l.add(e); }
+        if (l.isEmpty()) {            // older versions stored them without separators
+            String old = prefs.getString("kb_recent", "");
+            if (!old.isEmpty()) l.addAll(split(old));
+        }
         return l;
     }
 
@@ -932,89 +1104,112 @@ public class MacKeyboard {
         l.remove(e);
         l.add(0, e);
         StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < Math.min(30, l.size()); i++) sb.append(l.get(i));
-        a.prefs.edit().putString("kb_recent", sb.toString()).apply();
+        for (int i = 0; i < Math.min(32, l.size()); i++) sb.append(i > 0 ? "\t" : "").append(l.get(i));
+        prefs.edit().putString("kb_recent2", sb.toString()).apply();
     }
 
     List<String> searchEmoji(String q) {
-        List<String> res = new ArrayList<>();
-        String[] cats = allEmoji(new TextView(a).getPaint());
-        String lq = q.toLowerCase(Locale.ROOT).trim();
-        if (lq.isEmpty()) return res;
-        for (int c = 1; c < 9; c++) {
-            for (String e : split(cats[c])) {
-                boolean hit = false;
-                int cp = e.codePointAt(0);
-                if (c == 8) {
-                    String cc = "" + (char) ('A' + cp - 0x1F1E6) + (char) ('A' + e.codePointAt(2) - 0x1F1E6);
-                    hit = new Locale("", cc).getDisplayCountry(Locale.ENGLISH).toLowerCase(Locale.ROOT).contains(lq) || cc.toLowerCase(Locale.ROOT).equals(lq);
-                } else {
-                    try { String n = Character.getName(cp); hit = n != null && n.toLowerCase(Locale.ROOT).contains(lq); } catch (Throwable t) { }
-                }
-                if (hit && !res.contains(e)) res.add(e);
-                if (res.size() >= 40) return res;
-            }
+        EmojiData.load(a);
+        return EmojiData.search(q, 40);
+    }
+
+    LinearLayout skinBox;
+
+    /** Long press on an emoji that has skin tones: pick the variant. */
+    void showSkins(View anchor, String e, RectF cell) {
+        dismissAlt();
+        Paint p = new Paint();
+        p.setTypeface(Emoji.tf(a, false));
+        final String[] vs = EmojiData.skinsOf(e, p);
+        if (vs == null) return;
+        final LinearLayout box = new LinearLayout(a);
+        box.setPadding(dp(4), dp(4), dp(4), dp(4));
+        box.setBackground(keyBg(dark() ? 0xFF4A4A4E : 0xFFFFFFFF));
+        box.setElevation(dp(8));
+        for (final String v : vs) {
+            TextView t = emojiCell(v, 26, () -> { dismissAlt(); insert(v); recent(v); });
+            box.addView(t, new LinearLayout.LayoutParams(dp(40), dp(44)));
         }
-        return res;
+        int[] al = new int[2], hl = new int[2];
+        anchor.getLocationOnScreen(al);
+        host.getLocationOnScreen(hl);
+        int bw = dp(40) * vs.length + dp(8);
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.LEFT);
+        int left = (int) (al[0] - hl[0] + cell.centerX() - bw / 2f);
+        lp.leftMargin = Math.max(dp(4), Math.min(sw - bw - dp(4), left));
+        int top = (int) (al[1] - hl[1] + cell.top) - dp(52);
+        lp.topMargin = ime ? Math.max(0, top) : top;
+        host.addView(box, lp);
+        skinBox = box;
     }
 
     void buildEmoji() {
+        EmojiData.load(a);
         final boolean big = tablet && !floating;
         int rows = floating ? 4 : (big ? 6 : 4);
-        int cell = a.dp(big ? 46 : 40);
+        if (ime && !big) rows = sh > sw ? 5 : 4;
+        int cell = dp(big ? 46 : 40);
         TextView title = Ui.tv(a, emCat == 0 ? "FREQUENTLY USED" : emCat == 9 ? "MEMOJI" : emCat == 10 ? "STICKERS" : new String[]{"", "SMILEYS & PEOPLE", "ANIMALS & NATURE", "FOOD & DRINK", "ACTIVITY", "TRAVEL & PLACES", "OBJECTS", "SYMBOLS", "FLAGS"}[emCat], 10.5f, 0xFF8E8E93, true);
-        title.setPadding(a.dp(10), a.dp(4), 0, a.dp(2));
-        panel.addView(title, new LinearLayout.LayoutParams(-1, a.dp(22)));
-        HorizontalScrollView hs = new HorizontalScrollView(a);
-        hs.setHorizontalScrollBarEnabled(false);
-        LinearLayout grid = new LinearLayout(a);
+        title.setPadding(dp(10), dp(4), 0, dp(2));
+        panel.addView(title, new LinearLayout.LayoutParams(-1, dp(22)));
         List<String> items = new ArrayList<>();
         if (emCat == 0) items = recents();
-        else if (emCat >= 1 && emCat <= 8) items = split(allEmoji(new TextView(a).getPaint())[emCat]);
-        if (emCat == 10) stickerGrid(grid, rows, cell);
-        else if (emCat == 9) memojiGrid(grid, rows, cell);
-        else if (items.isEmpty()) { TextView t = Ui.tv(a, L.t("No Results"), 13, 0xFF8E8E93, false); t.setPadding(a.dp(12), a.dp(20), 0, 0); grid.addView(t); }
-        else {
-            int cols = (items.size() + rows - 1) / rows;
-            for (int c = 0; c < cols; c++) {
-                LinearLayout col = new LinearLayout(a);
-                col.setOrientation(LinearLayout.VERTICAL);
-                for (int r = 0; r < rows; r++) {
-                    int i = c * rows + r;
-                    if (i < items.size()) {
-                        final String e = items.get(i);
-                        TextView t = emojiCell(e, big ? 29 : 25, () -> { insert(e); recent(e); });
-                        col.addView(t, new LinearLayout.LayoutParams(cell, cell));
-                    } else col.addView(new View(a), new LinearLayout.LayoutParams(cell, cell));
-                }
-                grid.addView(col);
-            }
+        else if (emCat >= 1 && emCat <= 8) items = EmojiData.byCat[emCat];
+        if (emCat == 10 || emCat == 9 || items.isEmpty()) {
+            HorizontalScrollView hs = new HorizontalScrollView(a);
+            hs.setHorizontalScrollBarEnabled(false);
+            LinearLayout grid = new LinearLayout(a);
+            if (emCat == 10) stickerGrid(grid, rows, cell);
+            else if (emCat == 9) memojiGrid(grid, rows, cell);
+            else { TextView t = Ui.tv(a, L.t("No Results"), 13, 0xFF8E8E93, false); t.setPadding(dp(12), dp(20), 0, 0); grid.addView(t); }
+            hs.addView(grid);
+            panel.addView(hs, new LinearLayout.LayoutParams(-1, cell * rows));
+        } else {
+            final EmojiGridView g = new EmojiGridView(a);
+            float px = android.util.TypedValue.applyDimension(android.util.TypedValue.COMPLEX_UNIT_SP, big ? 29 : 25, a.getResources().getDisplayMetrics());
+            g.setData(items, rows, cell, px, dark() ? 0x33FFFFFF : 0x1F000000, new EmojiGridView.Cb() {
+                @Override public void tap(String e) { dismissAlt(); insert(e); recent(e); tick(g); }
+                @Override public void hold(String e, RectF c) { tick(g); showSkins(g, e, c); }
+            });
+            panel.addView(g, new LinearLayout.LayoutParams(-1, cell * rows));
         }
-        hs.addView(grid);
-        panel.addView(hs, new LinearLayout.LayoutParams(-1, cell * rows));
 
-        // bottom bar: ABC | search | categories | space | delete | hide
+        // bottom bar: ABC | search | categories | delete | hide
         LinearLayout b = new LinearLayout(a);
         b.setGravity(Gravity.CENTER_VERTICAL);
-        b.addView(barBtn("ABC", () -> { page = 0; build(); }), new LinearLayout.LayoutParams(a.dp(48), -1));
-        b.addView(barBtn("\uD83D\uDD0D", () -> { emSearch = true; searchBuf.setLength(0); page = 0; build(); }), new LinearLayout.LayoutParams(a.dp(36), -1));
+        b.addView(barBtn("ABC", () -> { page = 0; build(); }), new LinearLayout.LayoutParams(dp(48), -1));
+        b.addView(barIcon("magnifyingglass", () -> { emSearch = true; searchBuf.setLength(0); page = 0; build(); }), new LinearLayout.LayoutParams(dp(36), -1));
         HorizontalScrollView cs = new HorizontalScrollView(a);
         cs.setHorizontalScrollBarEnabled(false);
         LinearLayout cl = new LinearLayout(a);
         for (int i = 0; i < CAT_ICON.length; i++) {
             final int k = i;
-            TextView t = Ui.tv(a, CAT_ICON[i], 17, cText(), false);
-            t.setGravity(Gravity.CENTER);
-            t.setTypeface(Emoji.font(false));
+            int tint = i == emCat ? cText() : 0xFF8E8E93;
+            View ic = i == 9 ? sfImg("person_crop_circle", tint) : res(CAT_ICON[i], tint);
+            FrameLayout t = iconBox(ic, 20);
             if (i == emCat) t.setBackground(keyBg(dark() ? 0x44FFFFFF : 0x22000000));
             t.setOnClickListener(v -> { emCat = k; build(); });
-            cl.addView(t, new LinearLayout.LayoutParams(a.dp(38), a.dp(32)));
+            cl.addView(t, new LinearLayout.LayoutParams(dp(38), dp(32)));
         }
         cs.addView(cl);
         b.addView(cs, new LinearLayout.LayoutParams(0, -1, 1f));
-        b.addView(barBtn("\u232B", this::backspace), new LinearLayout.LayoutParams(a.dp(44), -1));
-        b.addView(barBtn("\u2328\u2193", this::hide), new LinearLayout.LayoutParams(a.dp(44), -1));
-        panel.addView(b, new LinearLayout.LayoutParams(-1, a.dp(38)));
+        b.addView(delBarKey(), new LinearLayout.LayoutParams(dp(44), -1));
+        b.addView(barIcon("keyboard_chevron_compact_down", this::hide), new LinearLayout.LayoutParams(dp(44), -1));
+        panel.addView(b, new LinearLayout.LayoutParams(-1, dp(38)));
+    }
+
+    /** Backspace in the emoji panel bar; holding it repeats. */
+    View delBarKey() {
+        final FrameLayout t = iconBox(sfImg("delete_left", cText()), 22);
+        final Runnable rep = new Runnable() { @Override public void run() { backspace(); tick(t); h.postDelayed(this, 55); } };
+        t.setOnTouchListener((v, e) -> {
+            switch (e.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN: backspace(); tick(v); h.postDelayed(rep, 420); break;
+                case MotionEvent.ACTION_UP: case MotionEvent.ACTION_CANCEL: h.removeCallbacks(rep); break;
+            }
+            return true;
+        });
+        return t;
     }
 
     void memojiGrid(LinearLayout grid, int rows, int cell) {
@@ -1040,7 +1235,7 @@ public class MacKeyboard {
                     t.setTypeface(Emoji.font(false));
                     t.setBackground(g);
                     t.setOnClickListener(v -> { insert(e); recent(e); tick(v); });
-                    f.addView(t, new FrameLayout.LayoutParams(cell - a.dp(8), cell - a.dp(8), Gravity.CENTER));
+                    f.addView(t, new FrameLayout.LayoutParams(cell - dp(8), cell - dp(8), Gravity.CENTER));
                 }
                 col.addView(f, new LinearLayout.LayoutParams(cell, cell));
             }
@@ -1063,11 +1258,11 @@ public class MacKeyboard {
                 int i = c * rows + r;
                 FrameLayout f = new FrameLayout(a);
                 if (i == 0) {
-                    TextView plus = Ui.tv(a, "+", 26, cText(), false);
-                    plus.setGravity(Gravity.CENTER);
+                    FrameLayout plus = new FrameLayout(a);
+                    plus.addView(res("kb_add_photo", cText()), new FrameLayout.LayoutParams(dp(26), dp(26), Gravity.CENTER));
                     plus.setBackground(keyBg(dark() ? 0x33FFFFFF : 0x14000000));
                     plus.setOnClickListener(v -> addSticker());
-                    f.addView(plus, new FrameLayout.LayoutParams(cell - a.dp(8), cell - a.dp(8), Gravity.CENTER));
+                    f.addView(plus, new FrameLayout.LayoutParams(cell - dp(8), cell - dp(8), Gravity.CENTER));
                 } else if (i < total) {
                     final File sf = fs.get(i - 1);
                     android.widget.ImageView iv = new android.widget.ImageView(a);
@@ -1075,7 +1270,7 @@ public class MacKeyboard {
                     iv.setScaleType(android.widget.ImageView.ScaleType.FIT_CENTER);
                     iv.setOnClickListener(v -> copySticker(sf));
                     iv.setOnLongClickListener(v -> { sf.delete(); build(); return true; });
-                    f.addView(iv, new FrameLayout.LayoutParams(cell - a.dp(6), cell - a.dp(6), Gravity.CENTER));
+                    f.addView(iv, new FrameLayout.LayoutParams(cell - dp(6), cell - dp(6), Gravity.CENTER));
                 }
                 col.addView(f, new LinearLayout.LayoutParams(cell, cell));
             }
@@ -1084,23 +1279,28 @@ public class MacKeyboard {
     }
 
     void addSticker() {
-        a.pick("image/*", false, us -> {
-            try {
-                java.io.InputStream in = a.getContentResolver().openInputStream(us.get(0));
-                android.graphics.Bitmap b = android.graphics.BitmapFactory.decodeStream(in);
-                in.close();
-                int mx = 512;
-                float sc = Math.min(1f, mx / (float) Math.max(b.getWidth(), b.getHeight()));
-                android.graphics.Bitmap o = android.graphics.Bitmap.createScaledBitmap(b, Math.max(1, (int) (b.getWidth() * sc)), Math.max(1, (int) (b.getHeight() * sc)), true);
-                java.io.FileOutputStream fo = new java.io.FileOutputStream(new File(stickerDir(), "s" + System.currentTimeMillis() + ".png"));
-                o.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, fo);
-                fo.close();
-                a.runOnUiThread(() -> { if (showing) { page = 3; emCat = 10; build(); } });
-            } catch (Exception e) { }
-        });
+        if (ime) { if (svc != null) svc.startBridge("sticker"); return; }
+        act.pick("image/*", false, us -> saveSticker(us.get(0)));
+    }
+
+    /** Saves a picked image as a personal sticker (max 512 px) and opens the sticker tab. */
+    public void saveSticker(Uri u) {
+        try {
+            java.io.InputStream in = a.getContentResolver().openInputStream(u);
+            android.graphics.Bitmap b = android.graphics.BitmapFactory.decodeStream(in);
+            in.close();
+            int mx = 512;
+            float sc = Math.min(1f, mx / (float) Math.max(b.getWidth(), b.getHeight()));
+            android.graphics.Bitmap o = android.graphics.Bitmap.createScaledBitmap(b, Math.max(1, (int) (b.getWidth() * sc)), Math.max(1, (int) (b.getHeight() * sc)), true);
+            java.io.FileOutputStream fo = new java.io.FileOutputStream(new File(stickerDir(), "s" + System.currentTimeMillis() + ".png"));
+            o.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, fo);
+            fo.close();
+            host.post(() -> { if (showing) { page = 3; emCat = 10; build(); } });
+        } catch (Exception e) { }
     }
 
     void copySticker(File f) {
+        if (ime && svc != null) { svc.commitSticker(f); return; }
         try {
             ClipboardManager cm = (ClipboardManager) a.getSystemService(Context.CLIPBOARD_SERVICE);
             cm.setPrimaryClip(ClipData.newUri(a.getContentResolver(), "sticker", FileProv.uri(f)));
