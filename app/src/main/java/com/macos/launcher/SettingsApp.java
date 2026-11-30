@@ -285,6 +285,21 @@ public class SettingsApp {
             seg.addView(t, new LinearLayout.LayoutParams(a.dp(58), a.dp(26)));
         }
         row(c, "Keyboard Type", "iPad or iPhone design", seg);
+        int hp = Math.max(70, Math.min(130, a.prefs.getInt("kb_height", 100)));
+        final TextView hv = Ui.tv(a, hp + "%", 12.5f, Theme.sub(), true);
+        hv.setOnClickListener(v -> { a.prefs.edit().putInt("kb_height", 100).apply(); show("Keyboard"); });
+        row(c, "Keyboard height", "Drag to make the keys shorter or taller (tap the number to reset)", hv);
+        final android.widget.SeekBar sb = new android.widget.SeekBar(a);
+        sb.setMax(60);
+        sb.setProgress(hp - 70);
+        try { sb.getProgressDrawable().setTint(Theme.accent); sb.getThumb().setTint(Theme.accent); } catch (Exception e) { }
+        sb.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(android.widget.SeekBar b, int p, boolean user) { hv.setText((p + 70) + "%"); }
+            @Override public void onStartTrackingTouch(android.widget.SeekBar b) { }
+            @Override public void onStopTrackingTouch(android.widget.SeekBar b) { a.prefs.edit().putInt("kb_height", b.getProgress() + 70).apply(); }
+        });
+        sb.setPadding(a.dp(18), a.dp(2), a.dp(18), a.dp(12));
+        c.addView(sb, new LinearLayout.LayoutParams(-1, -2));
         LinearLayout c2 = card();
         toggleRow(c2, "Floating keyboard", "A small keyboard you can move", a.prefs.getBoolean("kb_float", false), v -> a.prefs.edit().putBoolean("kb_float", v).apply());
         toggleRow(c2, "Predictive text", "QuickType suggestions above the keys", a.prefs.getBoolean("kb_predict", true), v -> a.prefs.edit().putBoolean("kb_predict", v).apply());

@@ -5,6 +5,7 @@ import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.PorterDuff;
 import android.graphics.RectF;
@@ -231,26 +232,29 @@ public class MacKeyboard {
 
     // ---------------------------------------------------------------- colours
     boolean dark() { return Theme.dark; }
-    int cBg() { return dark() ? 0xF21C1C1E : (tablet ? 0xF5D1D4DB : 0xF0E4E6EC); }
-    int cKey() { return dark() ? 0xFF5B5B5F : 0xFFFFFFFF; }
-    int cSpecial() { return dark() ? 0xFF3A3A3C : 0xFFAEB4BE; }
+    /** iPad design: tablet layout that is not the small floating keyboard. */
+    boolean ipad() { return tablet && !floating; }
+    int cBg() { return dark() ? (ipad() ? 0xF01C1C1E : 0xF21C1C1E) : (tablet ? (ipad() ? 0xE6DCE6EE : 0xF5D1D4DB) : 0xF0E4E6EC); }
+    int cKey() { return dark() ? (ipad() ? 0xFF48484A : 0xFF5B5B5F) : (ipad() ? 0xEBFFFFFF : 0xFFFFFFFF); }
+    int cSpecial() { return dark() ? (ipad() ? 0xFF3B3B3D : 0xFF3A3A3C) : (ipad() ? 0xB8FFFFFF : 0xFFAEB4BE); }
     int cText() { return dark() ? 0xFFFFFFFF : 0xFF000000; }
     int cPress() { return dark() ? 0xFF7A7A7F : 0xFFC7CBD3; }
 
     GradientDrawable keyBg(int color) {
         GradientDrawable g = new GradientDrawable();
         g.setColor(color);
-        g.setCornerRadius(dp(tablet ? 7 : 8.5f));
+        g.setCornerRadius(dp(tablet ? 9 : 8.5f));
         return g;
     }
 
     // ---------------------------------------------------------------- build
     int rowHeight(int rows) {
-        float avail = Math.min(sh * (floating ? .45f : .56f), dp(floating ? 230 : 330));
+        float k = Math.max(70, Math.min(130, prefs.getInt("kb_height", 100))) / 100f;   // Settings > Keyboard > Keyboard height
+        float avail = Math.min(sh * (floating ? .45f : .56f) * k, dp((floating ? 230 : 330) * k));
         int rh = (int) ((avail - dp(40)) / rows);
-        int max = floating ? 34 : 50;
+        float max = floating ? 34 : 50;
         if (ime) max = sh > sw ? 46 : 42;
-        return Math.max(dp(30), Math.min(dp(max), rh));
+        return Math.max(dp(24), Math.min(dp(max * k), rh));
     }
 
     void build() {
@@ -258,21 +262,26 @@ public class MacKeyboard {
         dismissAlt();
         if (ime) { floating = false; refreshMetrics(); tablet = detectTablet(); }
         boolean ph = !tablet || floating;
-        int pad = dp(floating ? 6 : (ph ? 4 : 6));
-        panel.setPadding(pad, dp(4), pad, dp(floating ? 4 : 6));
+        int pad = dp(floating ? 6 : (ipad() ? 9 : (ph ? 4 : 6)));
+        panel.setPadding(pad, dp(ipad() ? 6 : 4), pad, dp(floating ? 4 : (ipad() ? 9 : 6)));
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(cBg());
-        float r = dp(floating ? 18 : (tablet || ime ? 0 : 14));
-        bg.setCornerRadii(new float[]{r, r, r, r, floating ? r : 0, floating ? r : 0, floating ? r : 0, floating ? r : 0});
+        boolean ip = ipad();
+        float r = dp(floating ? 18 : (ip ? 26 : (tablet || ime ? 0 : 14)));
+        float rb = (floating || ip) ? r : 0;
+        bg.setCornerRadii(new float[]{r, r, r, r, rb, rb, rb, rb});
         panel.setBackground(bg);
         FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) panel.getLayoutParams();
         if (floating) {
             lp.width = dp(330);
+            lp.setMargins(0, 0, 0, 0);
             lp.gravity = Gravity.BOTTOM | Gravity.LEFT;
             if (panel.getTag() == null) { panel.setTranslationX((sw - dp(330)) / 2f); panel.setTranslationY(-dp(10)); panel.setTag("f"); }
         } else {
             lp.width = (!tablet && !ime) ? Math.min(sw, dp(620)) : -1;
             lp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
+            int gm = ip ? dp(6) : 0;
+            lp.setMargins(gm, 0, gm, gm);
             panel.setTranslationX(0); panel.setTranslationY(0); panel.setTag(null);
         }
         panel.setLayoutParams(lp);
@@ -281,7 +290,7 @@ public class MacKeyboard {
         if (page == 3) { buildEmoji(); }
         else {
             panel.addView(buildBar(), new LinearLayout.LayoutParams(-1, dp(emSearch ? 42 : 38)));
-            int rows = (tablet && !floating && page == 0) ? 5 : 4;
+            int rows = 4;
             int rh = rowHeight(rows);
             if (page == 0) letters(rh); else symbols(rh);
         }
@@ -357,7 +366,6 @@ public class MacKeyboard {
                 bar.addView(d, dl);
             }
         }
-        if (tablet && !floating) bar.addView(barBtn("Aa", null), new LinearLayout.LayoutParams(dp(52), -1));
         return bar;
     }
 
@@ -396,11 +404,22 @@ public class MacKeyboard {
         return f;
     }
 
-    FrameLayout iconKey(View ic, int bgc, float wDp, float hDp) {
+    FrameLayout iconKey(View ic, int bgc, float wDp, float hDp) { return iconKey(ic, bgc, wDp, hDp, Gravity.CENTER); }
+
+    FrameLayout iconKey(View ic, int bgc, float wDp, float hDp, int grav) {
         FrameLayout f = new FrameLayout(a);
         f.setBackground(keyBg(bgc));
-        f.addView(ic, new FrameLayout.LayoutParams(dp(wDp), dp(hDp), Gravity.CENTER));
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(dp(wDp), dp(hDp), grav);
+        if (grav != Gravity.CENTER) { lp.leftMargin = dp(9); lp.rightMargin = dp(9); lp.bottomMargin = dp(8); }
+        f.addView(ic, lp);
         return f;
+    }
+
+    /** Text key whose label sits in a bottom corner (iPad style). */
+    void corner(TextView t, int grav) {
+        if (grav == Gravity.CENTER) return;
+        t.setGravity(grav);
+        t.setPadding(dp(10), 0, dp(10), dp(8));
     }
 
     FrameLayout barIcon(String sf, final Runnable r) {
@@ -432,27 +451,31 @@ public class MacKeyboard {
 
     Locale LANG_LOCALE() { return Locale.forLanguageTag(LANG_TAGS[lang]); }
 
+    static final String H1 = "1234567890", H2 = "@#$&*()'\"", H3 = "%-+=/;:";
+
+    String hintAt(String set, int i) { return i < set.length() ? String.valueOf(set.charAt(i)) : null; }
+
     void letters(int rh) {
         String[] lay = LAYOUT[lang];
-        boolean big = tablet && !floating;
-        if (big) {
-            LinearLayout r0 = row(rh);
-            String nums = "1234567890";
-            for (int i = 0; i < nums.length(); i++) add(r0, charKey(String.valueOf(nums.charAt(i)), false), 1f);
-            add(r0, delKey(), 1.4f);
-        }
+        boolean big = ipad();
+        boolean hints = big && !(lang >= 5 && lang <= 8);
+        float tot = Math.max(11.5f, lay[0].length() + 1.5f);
         LinearLayout r1 = row(rh);
-        if (big) add(r1, special("tab", () -> insert("\t")), 1.4f);
-        for (int i = 0; i < lay[0].length(); i++) add(r1, charKey(cased(String.valueOf(lay[0].charAt(i))), true), 1f);
+        for (int i = 0; i < lay[0].length(); i++) add(r1, charKey(cased(String.valueOf(lay[0].charAt(i))), true, hints ? hintAt(H1, i) : null, false), 1f);
+        if (big) add(r1, delKey(), tot - lay[0].length());
         LinearLayout r2 = row(rh);
-        if (big) add(r2, capsKey(), 1.7f); else spacer(r2, .5f);
-        for (int i = 0; i < lay[1].length(); i++) add(r2, charKey(cased(String.valueOf(lay[1].charAt(i))), true), 1f);
-        if (big) add(r2, special(enterLabel(), this::enter), 1.7f); else spacer(r2, .5f);
+        spacer(r2, .5f);
+        for (int i = 0; i < lay[1].length(); i++) add(r2, charKey(cased(String.valueOf(lay[1].charAt(i))), true, hints ? hintAt(H2, i) : null, false), 1f);
+        if (big) add(r2, returnKey(), Math.max(1.5f, tot - .5f - lay[1].length())); else spacer(r2, .5f);
         LinearLayout r3 = row(rh);
-        add(r3, shiftKey(), big ? 2.1f : 1.4f);
-        for (int i = 0; i < lay[2].length(); i++) add(r3, charKey(cased(String.valueOf(lay[2].charAt(i))), true), 1f);
-        if (big) { add(r3, charKey(",", false), 1f); add(r3, charKey(".", false), 1f); add(r3, shiftKey(), 2.1f); }
-        else add(r3, delKey(), 1.4f);
+        float sw3 = big ? Math.max(1.2f, (tot - lay[2].length() - 2f) / 2f) : 1.4f;
+        add(r3, shiftKey(big ? Gravity.BOTTOM | Gravity.LEFT : Gravity.CENTER), sw3);
+        for (int i = 0; i < lay[2].length(); i++) add(r3, charKey(cased(String.valueOf(lay[2].charAt(i))), true, hints ? hintAt(H3, i) : null, false), 1f);
+        if (big) {
+            add(r3, charKey(",", false, "!", true), 1f);
+            add(r3, charKey(".", false, "?", true), 1f);
+            add(r3, shiftKey(Gravity.BOTTOM | Gravity.RIGHT), sw3);
+        } else add(r3, delKey(), 1.4f);
         bottomRow(rh, false);
     }
 
@@ -475,28 +498,33 @@ public class MacKeyboard {
 
     void bottomRow(int rh, boolean sym) {
         LinearLayout r = row(rh);
-        boolean big = tablet && !floating;
-        if (big && !sym) {
-            add(r, emojiKey(), 1.3f);
-            add(r, special(".?123", () -> { page = 1; build(); }), 1.3f);
-            add(r, micKey(), 1.3f);
-            add(r, spaceKey(), 6f);
-            add(r, special(".?123", () -> { page = 1; build(); }), 1.3f);
-            add(r, globeKey(), 1.3f);
-            add(r, hideKey(), 1.3f);
+        if (ipad()) {
+            final String lab = sym ? "ABC" : ".?123";
+            Runnable go = () -> { page = sym ? 0 : 1; build(); };
+            add(r, emojiKey(), 1.0f);
+            add(r, special(lab, go, Gravity.BOTTOM | Gravity.LEFT), 1.0f);
+            add(r, micKey(), 1.0f);
+            add(r, spaceKey(), 6.0f);
+            add(r, special(lab, go, Gravity.BOTTOM | Gravity.RIGHT), 1.5f);
+            add(r, hideKey(), 1.5f);
         } else {
             add(r, special(sym ? "ABC" : "123", () -> { page = sym ? 0 : 1; build(); }), 1.4f);
             add(r, globeKey(), 1.1f);
             add(r, spaceKey(), 4.6f);
             add(r, micKey(), 1.1f);
-            add(r, special(enterLabel(), this::enter), 1.7f);
+            add(r, returnKey(), 1.7f);
         }
     }
 
     /** Label of the return key; the system keyboard follows the app's IME action (Go, Search, Send ...). */
+    int imeOptions() {
+        if (ime) return svc != null && svc.info != null ? svc.info.imeOptions : 0;
+        return target != null ? target.getImeOptions() : 0;
+    }
+
     String enterLabel() {
-        if (!ime || svc == null || svc.info == null) return "return";
-        int o = svc.info.imeOptions;
+        int o = imeOptions();
+        if (!ime && target != null && ((target.getInputType() & android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE) != 0)) return "return";
         if ((o & EditorInfo.IME_FLAG_NO_ENTER_ACTION) != 0) return "return";
         switch (o & EditorInfo.IME_MASK_ACTION) {
             case EditorInfo.IME_ACTION_GO: return "Go";
@@ -536,15 +564,42 @@ public class MacKeyboard {
         });
     }
 
-    TextView special(final String label, final Runnable r) {
+    TextView special(final String label, final Runnable r) { return special(label, r, Gravity.CENTER); }
+
+    TextView special(final String label, final Runnable r, int grav) {
         final TextView t = base(label, cSpecial(), label.length() > 3 ? 12.5f : 15f);
+        corner(t, grav);
         wire(t, cSpecial(), r);
         return t;
     }
 
+    /** Return key: blue with the app's action (Search, Go, Send ...) when there is one, like the iPad. */
+    View returnKey() {
+        String lab = enterLabel();
+        boolean action = !lab.equals("return");
+        int bg = action ? 0xFF3478F6 : cSpecial();
+        int grav = ipad() ? (Gravity.BOTTOM | Gravity.RIGHT) : Gravity.CENTER;
+        View v;
+        if (lab.equals("Search")) v = iconKey(sfImg("magnifyingglass", 0xFFFFFFFF), bg, 21, 21, grav);
+        else {
+            TextView t = base(lab, bg, lab.length() > 3 ? 12.5f : 15f);
+            if (action) t.setTextColor(0xFFFFFFFF);
+            corner(t, grav);
+            v = t;
+        }
+        wire(v, bg, this::enter);
+        return v;
+    }
+
     View emojiKey() {
-        FrameLayout f = iconKey(res(dark() ? "kb_emoji_w" : "kb_emoji_b", 0), cSpecial(), 22, 22);
-        wire(f, cSpecial(), () -> { page = 3; build(); });
+        final FrameLayout f = iconKey(res(dark() ? "kb_emoji_w" : "kb_emoji_b", 0), cSpecial(), 22, 22, ipad() ? Gravity.BOTTOM | Gravity.LEFT : Gravity.CENTER);
+        final boolean[] lp = {false};
+        f.setOnTouchListener((v, e) -> {      // tap = emoji, hold = language / keyboard menu
+            if (e.getActionMasked() == MotionEvent.ACTION_DOWN) { lp[0] = false; f.setBackground(keyBg(cPress())); tick(v); h.postDelayed(() -> { lp[0] = true; kbMenu(f, false); }, 380); }
+            if (e.getActionMasked() == MotionEvent.ACTION_UP) { h.removeCallbacksAndMessages(null); f.setBackground(keyBg(cSpecial())); if (!lp[0]) { page = 3; build(); } }
+            if (e.getActionMasked() == MotionEvent.ACTION_CANCEL) { h.removeCallbacksAndMessages(null); f.setBackground(keyBg(cSpecial())); }
+            return true;
+        });
         return f;
     }
 
@@ -554,8 +609,8 @@ public class MacKeyboard {
         return f;
     }
 
-    View shiftKey() {
-        final FrameLayout t = iconKey(sfImg(shift == 2 ? "capslock_fill" : shift == 1 ? "shift_fill" : "shift", cText()), shift > 0 ? cKey() : cSpecial(), 21, 21);
+    View shiftKey(int grav) {
+        final FrameLayout t = iconKey(sfImg(shift == 2 ? "capslock_fill" : shift == 1 ? "shift_fill" : "shift", cText()), shift > 0 ? cKey() : cSpecial(), 21, 21, grav);
         t.setOnTouchListener((v, e) -> {
             if (e.getActionMasked() == MotionEvent.ACTION_DOWN) tick(v);
             if (e.getActionMasked() == MotionEvent.ACTION_UP) {
@@ -584,7 +639,7 @@ public class MacKeyboard {
     }
 
     View delKey() {
-        final FrameLayout t = iconKey(sfImg("delete_left", cText()), cSpecial(), 23, 23);
+        final FrameLayout t = iconKey(sfImg("delete_left", cText()), cSpecial(), 23, 23, ipad() ? Gravity.BOTTOM | Gravity.RIGHT : Gravity.CENTER);
         final Runnable rep = new Runnable() { @Override public void run() { backspace(); tick(t); h.postDelayed(this, 55); } };
         t.setOnTouchListener((v, e) -> {
             switch (e.getActionMasked()) {
@@ -617,7 +672,7 @@ public class MacKeyboard {
     }
 
     View hideKey() {
-        final FrameLayout t = iconKey(sfImg("keyboard_chevron_compact_down", cText()), cSpecial(), 24, 24);
+        final FrameLayout t = iconKey(sfImg("keyboard_chevron_compact_down", cText()), cSpecial(), 24, 24, ipad() ? Gravity.BOTTOM | Gravity.RIGHT : Gravity.CENTER);
         final boolean[] lp = {false};
         t.setOnTouchListener((v, e) -> {
             if (e.getActionMasked() == MotionEvent.ACTION_DOWN) { lp[0] = false; tick(v); h.postDelayed(() -> { lp[0] = true; kbMenu(t, true); }, 420); }
@@ -644,8 +699,44 @@ public class MacKeyboard {
     }
 
     /** Key that types a character. Long press shows accents; sliding picks one. */
-    View charKey(final String ch, final boolean bubbleOn) {
-        final TextView t = base(ch, cKey(), tablet && !floating ? 21 : 20);
+    /** Key with a small character above the letter (iPad). Flick down to type it; stacked keys (! over ,) type it with shift. */
+    final class HintText extends TextView {
+        final String hint;
+        final boolean stack;
+        final Paint hp = new Paint(Paint.ANTI_ALIAS_FLAG);
+        HintText(Context c, String hint, boolean stack) {
+            super(c);
+            this.hint = hint;
+            this.stack = stack;
+            hp.setTextAlign(Paint.Align.CENTER);
+            hp.setTypeface(Emoji.font(false));
+            hp.setColor(stack ? cText() : 0xFF8E8E93);
+            hp.setTextSize(android.util.TypedValue.applyDimension(android.util.TypedValue.COMPLEX_UNIT_SP, stack ? 21 : 10.5f, c.getResources().getDisplayMetrics()));
+        }
+        @Override protected void onDraw(Canvas c) {
+            super.onDraw(c);
+            c.drawText(hint, getWidth() / 2f, stack ? getHeight() * .42f : dp(16), hp);
+        }
+    }
+
+    View charKey(final String ch, final boolean bubbleOn) { return charKey(ch, bubbleOn, null, false); }
+
+    View charKey(final String ch, final boolean bubbleOn, final String hint, final boolean stack) {
+        final TextView t;
+        if (hint != null) {
+            HintText ht = new HintText(a, hint, stack);
+            ht.setText(ch);
+            ht.setTextColor(cText());
+            ht.setTextSize(ipad() ? 21 : 20);
+            ht.setTypeface(Emoji.font(false));
+            ht.setIncludeFontPadding(false);
+            ht.setGravity(stack ? Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL : Gravity.CENTER);
+            ht.setPadding(0, stack ? 0 : dp(11), 0, stack ? dp(9) : 0);
+            ht.setBackground(keyBg(cKey()));
+            t = ht;
+        } else t = base(ch, cKey(), ipad() ? 21 : 20);
+        final float[] y0 = {0};
+        final boolean[] fl = {false};
         final String alts = altFor(ch);
         final boolean[] pop = {false};
         final LinearLayout[] alt = {null};
@@ -655,18 +746,21 @@ public class MacKeyboard {
                 case MotionEvent.ACTION_DOWN:
                     t.setBackground(keyBg(cPress()));
                     tick(v);
-                    pop[0] = false; sel[0] = -1;
+                    pop[0] = false; sel[0] = -1; fl[0] = false; y0[0] = e.getRawY();
                     if (bubbleOn && (!tablet || floating)) showBubble(t, ch);
                     if (!alts.isEmpty()) h.postDelayed(() -> { pop[0] = true; hideBubble(); alt[0] = showAlts(t, ch, alts); }, 380);
                     return true;
                 case MotionEvent.ACTION_MOVE:
                     if (pop[0] && alt[0] != null) sel[0] = highlight(alt[0], e.getRawX());
+                    else if (hint != null && !fl[0] && e.getRawY() - y0[0] > dp(16)) { fl[0] = true; h.removeCallbacksAndMessages(null); }
                     return true;
                 case MotionEvent.ACTION_UP:
                     h.removeCallbacksAndMessages(null);
                     t.setBackground(keyBg(cKey()));
                     hideBubble();
-                    if (pop[0] && alt[0] != null) {
+                    if (fl[0]) { typeChar(hint); fl[0] = false; }
+                    else if (stack && shift > 0) typeChar(hint);
+                    else if (pop[0] && alt[0] != null) {
                         String chosen = sel[0] >= 0 ? ((TextView) alt[0].getChildAt(sel[0])).getText().toString() : ch;
                         dismissAlt();
                         typeChar(chosen);
