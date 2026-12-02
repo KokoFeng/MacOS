@@ -176,6 +176,27 @@ public class MacKeyboard {
         if (target != e) { target = e; io = new EtIo(e); shift = 0; page = 0; emSearch = false; searchBuf.setLength(0); autoCap(); }
     }
 
+    boolean downOutside;
+
+    /** A tap outside the keyboard (and outside the text field) closes it; called from MainActivity for every touch. */
+    public void onOutsideTouch(MotionEvent e) {
+        if (!showing || ime) return;
+        int x = (int) e.getRawX(), y = (int) e.getRawY();
+        if (e.getActionMasked() == MotionEvent.ACTION_DOWN) {
+            Rect r = new Rect();
+            boolean vis = panel.getGlobalVisibleRect(r);
+            downOutside = !(vis && r.contains(x, y));
+        } else if (e.getActionMasked() == MotionEvent.ACTION_UP && downOutside) {
+            downOutside = false;
+            View f = act.getCurrentFocus();
+            if (f instanceof EditText) {
+                Rect fr = new Rect();
+                if (f.getGlobalVisibleRect(fr) && fr.contains(x, y)) return;   // tapping the field keeps the keyboard
+            }
+            hide();
+        } else if (e.getActionMasked() == MotionEvent.ACTION_CANCEL) downOutside = false;
+    }
+
     /** Called from MainActivity for taps on an already focused field so it can reopen after being hidden. */
     public void onTouch(MotionEvent e) {
         if (e.getActionMasked() != MotionEvent.ACTION_UP) return;

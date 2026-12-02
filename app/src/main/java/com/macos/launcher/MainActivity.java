@@ -273,8 +273,8 @@ public class MainActivity extends Activity {
         i.setAction(null);
         h.postDelayed(() -> { if (!MediaApp.open(this, u, nm, t)) Toast.makeText(this, L.t("This file can't be opened"), Toast.LENGTH_SHORT).show(); }, 700);
     }
-    @Override public void onBackPressed() { if (lock != null && lock.locked) { lock.onBack(); return; } dismissOverlays(); }
-    @Override public boolean dispatchTouchEvent(MotionEvent e) { lastTouch = SystemClock.elapsedRealtime(); boolean r = super.dispatchTouchEvent(e); if (kb != null) kb.onTouch(e); return r; }
+    @Override public void onBackPressed() { if (lock != null && lock.locked) { lock.onBack(); return; } if (kb != null && kb.showing) { kb.hide(); return; } dismissOverlays(); }
+    @Override public boolean dispatchTouchEvent(MotionEvent e) { lastTouch = SystemClock.elapsedRealtime(); boolean r = super.dispatchTouchEvent(e); if (kb != null) { kb.onOutsideTouch(e); kb.onTouch(e); } return r; }
     @Override protected void onResume() { super.onResume(); if (blocked) return; if (!Guard.ok(this)) { Guard.block(this); return; } h.removeCallbacks(tick); h.post(tick); if (lock != null) lock.onResume(); FengStore.onResume(); }
     @Override protected void onStart() { super.onStart(); try { awh.startListening(); } catch (Throwable t) { } }
     @Override protected void onStop() { super.onStop(); try { awh.stopListening(); } catch (Throwable t) { } }
